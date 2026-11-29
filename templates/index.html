@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>试釉调配台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <h1>试釉调配台</h1>
+  <div id="msg" class="msg" hidden></div>
+
+  <section class="card" id="barrel-card">
+    <h2>桶况</h2>
+    <div id="barrel-info">加载中…</div>
+  </section>
+
+  <section class="card" id="new-barrel-card" hidden>
+    <h2>建新桶</h2>
+    <form id="barrel-form" class="grid-form">
+      <label>桶内总重（克）<input name="total_weight" type="number" min="0" step="1" required></label>
+      <label>色料重（克）<input name="colorant_weight" type="number" min="0" step="1" required></label>
+      <label>总重上限（克）<input name="weight_cap" type="number" min="1" step="1" required></label>
+      <label>目标色料百分比（整数 %）<input name="target_percent" type="number" min="0" max="100" step="1" required></label>
+      <button type="submit">建桶</button>
+    </form>
+  </section>
+
+  <section class="card" id="bags-card" hidden>
+    <h2>釉粉袋 <span id="bags-stats" class="muted"></span></h2>
+    <form id="bag-form" class="grid-form">
+      <label>袋号<input name="code" maxlength="32" required></label>
+      <label>标称总重（克）<input name="total_weight" type="number" min="1" step="1" required></label>
+      <label>色料重（克）<input name="colorant_weight" type="number" min="0" step="1" required></label>
+      <button type="submit">录入</button>
+    </form>
+    <table id="bags-table">
+      <thead><tr><th>袋号</th><th>标称总重</th><th>色料重</th><th>状态</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="card" id="plan-card" hidden>
+    <h2>配比方案</h2>
+    <button id="plan-btn">计算方案</button>
+    <div id="plan-info"></div>
+  </section>
+
+  <section class="card" id="pick-card" hidden>
+    <h2>领料</h2>
+    <button id="pick-btn">领下一袋</button>
+    <div id="pending-info"></div>
+    <form id="report-form" class="grid-form" hidden>
+      <label>实称总重（克）<input name="actual_total" type="number" min="1" step="1" required></label>
+      <label>实称色料重（克）<input name="actual_colorant" type="number" min="0" step="1" required></label>
+      <button type="submit">实称上报</button>
+    </form>
+  </section>
+
+  <section class="card" id="seal-card" hidden>
+    <h2>封桶</h2>
+    <button id="seal-btn">校验并发合格签</button>
+    <div id="seal-info"></div>
+  </section>
+
+  <section class="card" id="log-card" hidden>
+    <h2>入桶台账</h2>
+    <table id="log-table">
+      <thead><tr><th>袋号</th><th>实称总重</th><th>实称色料重</th><th>上报时间</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

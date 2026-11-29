@@ -1,0 +1,14 @@
+services:
+  glaze:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE: /data/glaze.db
+    volumes:
+      - glaze-data:/data   # SQLite 落盘，容器重启后可继续补报
+    mem_limit: 128m        # 128 MiB 内存上限
+    restart: unless-stopped
+
+volumes:
+  glaze-data:
