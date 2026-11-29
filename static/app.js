@@ -1,6 +1,7 @@
 const $ = (sel) => document.querySelector(sel);
 
 let currentPendingItemId = null;
+let currentPlanId = null;
 
 function showMsg(text, isError) {
   const el = $("#msg");
@@ -66,10 +67,12 @@ async function refresh() {
   });
 
   const plan = st.plan;
+  currentPlanId = plan ? plan.id : null;
   if (plan) {
     const done = plan.items.filter(i => i.state === "reported").length;
     $("#plan-info").innerHTML = `
       <p>方案 #${plan.id}：增重 ${plan.added_weight} 克，共 ${plan.items.length} 袋，已入桶 ${done} 袋。</p>
+      ${plan.stale_reason ? `<p class="warn">${plan.stale_reason}</p>` : ""}
       <ol>${plan.items.map(i => `
         <li>袋 ${i.code}（标称 ${i.total_weight} 克 / 色料 ${i.colorant_weight} 克）— ${ITEM_STATE[i.state]}
           ${i.state === "reported" ? `（实称 ${i.actual_total} 克 / ${i.actual_colorant} 克）` : ""}</li>`).join("")}
@@ -123,14 +126,15 @@ $("#bag-form").onsubmit = async (e) => {
 $("#plan-btn").onclick = async () => {
   try {
     const r = await api("/api/plan", {});
-    showMsg(`方案已生成：增重 ${r.added_weight} 克，袋号 ${r.bag_codes.join("、") || "（无需加袋）"}`, false);
+    showMsg(`方案 #${r.plan_id}：增重 ${r.added_weight} 克，袋号 ${r.bag_codes.join("、") || "（无需加袋）"}`, false);
   } catch (err) { showMsg(err.message, true); }
   refresh();
 };
 
 $("#pick-btn").onclick = async () => {
   try {
-    const r = await api("/api/pick", {});
+    // 带上当前页面看到的方案号：换了方案后旧页面只会被提示刷新，不会扣新方案的袋。
+    const r = await api("/api/pick", { plan_id: currentPlanId });
     showMsg(`领到袋 ${r.code}（标称 ${r.nominal_total} 克 / 色料 ${r.nominal_colorant} 克），请实称上报`, false);
   } catch (err) { showMsg(err.message, true); }
   refresh();

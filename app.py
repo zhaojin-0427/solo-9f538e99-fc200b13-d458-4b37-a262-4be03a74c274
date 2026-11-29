@@ -3,6 +3,12 @@
 流程：建桶 -> 录入釉粉袋 -> 计算方案（整袋、配比正好、总重不超限、增重最少）
 -> 逐袋领料 -> 实称上报（重报只算一次）-> 全部报完且实际配比达标 -> 发合格签封桶。
 实称有偏差时重新计算方案（补配）。状态全部落库，重启后可继续（含补报）。
+
+重算规则：
+- 候选袋 = 所有未领袋（在库 + 旧方案里还没领的袋），旧方案待领袋会重新参与配比；
+- 求解在数据库写事务之外进行，提交前按“桶况 + 未领袋”指纹复核，输入变过就不落库；
+- 每次换方案都会产生新的方案号，旧页面凭旧方案号领料只会被提示刷新；
+- 领料时记录该袋领用前的桶况快照，上报入桶走独立台账，已入桶的账不因换方案改动。
 """
 
 import os
@@ -12,6 +18,7 @@ from contextlib import contextmanager
 
 from flask import Flask, g, jsonify, render_template, request
 
+from planner import get_coordinator
 from solver import find_min_weight_subset
 
 MAX_BAGS = 28
@@ -56,11 +63,25 @@ CREATE TABLE IF NOT EXISTS plan_items (
     bag_id           INTEGER NOT NULL REFERENCES bags(id),
     seq              INTEGER NOT NULL,
     state            TEXT NOT NULL DEFAULT 'waiting',  -- waiting/picked/reported
+    base_total       INTEGER,                   -- 领用前桶内总重（领料时快照）
+    base_colorant    INTEGER,                   -- 领用前桶内色料重（领料时快照）
     picked_at        TEXT,
     actual_total     INTEGER,                   -- 实称总重（克）
     actual_colorant  INTEGER,                   -- 实称色料重（克）
     reported_at      TEXT
 );
+CREATE TABLE IF NOT EXISTS reports (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    barrel_id        INTEGER NOT NULL REFERENCES barrels(id),
+    plan_id          INTEGER NOT NULL REFERENCES plans(id),
+    item_id          INTEGER NOT NULL,          -- 对应的领料条目（唯一，保证只入桶一次）
+    bag_id           INTEGER NOT NULL REFERENCES bags(id),
+    actual_total     INTEGER NOT NULL,
+    actual_colorant  INTEGER NOT NULL,
+    created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_item ON reports(item_id);
+CREATE INDEX IF NOT EXISTS idx_plans_barrel ON plans(barrel_id, status);
 """
 
 
@@ -71,17 +92,53 @@ class ApiError(Exception):
         self.message = message
 
 
+def _migrate(conn):
+    """旧库补列：领用前桶况快照。旧账按方案快照与已报合计尽量回填。"""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(plan_items)")}
+    if "base_total" in cols:
+        return
+    conn.execute("ALTER TABLE plan_items ADD COLUMN base_total INTEGER")
+    conn.execute("ALTER TABLE plan_items ADD COLUMN base_colorant INTEGER")
+    for plan in conn.execute("SELECT * FROM plans ORDER BY id").fetchall():
+        running_t = plan["base_total"]
+        running_c = plan["base_colorant"]
+        rows = conn.execute(
+            "SELECT * FROM plan_items WHERE plan_id = ? ORDER BY id", (plan["id"],)
+        ).fetchall()
+        for item in rows:
+            conn.execute(
+                "UPDATE plan_items SET base_total = ?, base_colorant = ? WHERE id = ?",
+                (running_t, running_c, item["id"]),
+            )
+            if item["state"] == "reported":
+                running_t += item["actual_total"] or 0
+                running_c += item["actual_colorant"] or 0
+
+
 def create_app(test_config=None):
     app = Flask(__name__)
-    db_path = os.environ.get("DATABASE", os.path.join(os.path.dirname(__file__), "data", "glaze.db"))
-    app.config["DATABASE"] = db_path
+    app.config["DATABASE"] = os.environ.get(
+        "DATABASE", os.path.join(os.path.dirname(__file__), "data", "glaze.db")
+    )
     if test_config:
         app.config.update(test_config)
+    db_path = os.path.abspath(app.config["DATABASE"])
+    app.config["DATABASE"] = db_path
 
-    db_dir = os.path.dirname(os.path.abspath(app.config["DATABASE"]))
+    db_dir = os.path.dirname(db_path)
     os.makedirs(db_dir, exist_ok=True)
-    with sqlite3.connect(app.config["DATABASE"]) as conn:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
         conn.executescript(SCHEMA)
+        _migrate(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 同一数据库在同一进程内共用一个求解协调器：并发重算去重 + 排队，
+    # 查桶况不经过它，领料/上报只等当前一轮。
+    coordinator = get_coordinator(db_path)
 
     # ---------- 基础设施 ----------
 
@@ -155,6 +212,37 @@ def create_app(test_config=None):
         ).fetchone()
         return row["t"], row["c"]
 
+    def candidate_bags(db, barrel_id):
+        """未领袋：在库袋 + 旧方案里还没领的袋。"""
+        return db.execute(
+            "SELECT id, code, total_weight, colorant_weight FROM bags "
+            "WHERE barrel_id = ? AND state IN ('available', 'planned') ORDER BY id",
+            (barrel_id,),
+        ).fetchall()
+
+    def fingerprint(barrel, bags):
+        """桶况 + 未领袋：完全相同的输入只求解一次。"""
+        return (
+            barrel["id"],
+            barrel["total_weight"],
+            barrel["colorant_weight"],
+            barrel["weight_cap"],
+            barrel["target_percent"],
+            tuple(sorted((b["id"], b["total_weight"], b["colorant_weight"]) for b in bags)),
+        )
+
+    def plan_stale_reason(db, barrel, plan):
+        """方案相对当前桶况/袋目录是否已失效；返回提示文字或 None。"""
+        if plan is None or plan["status"] != "active":
+            return None
+        rep_t, rep_c = reported_sums(db, plan["id"])
+        if (barrel["total_weight"] != plan["base_total"] + rep_t
+                or barrel["colorant_weight"] != plan["base_colorant"] + rep_c):
+            return "桶况已变化，请重新计算方案"
+        if barrel["bags_version"] != plan["bags_version"]:
+            return "余袋已变化，请重新计算方案"
+        return None
+
     def parse_int(data, key, lo=None, hi=None):
         v = data.get(key)
         if isinstance(v, bool) or not isinstance(v, int):
@@ -165,13 +253,21 @@ def create_app(test_config=None):
             raise ApiError(400, f"{key} 不能大于 {hi}")
         return v
 
+    def optional_int(data, key):
+        v = data.get(key)
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ApiError(400, f"{key} 必须为整数")
+        return v
+
     # ---------- 页面 ----------
 
     @app.get("/")
     def index():
         return render_template("index.html")
 
-    # ---------- 状态 ----------
+    # ---------- 状态（不等求解） ----------
 
     @app.get("/api/state")
     def api_state():
@@ -200,19 +296,19 @@ def create_app(test_config=None):
                 "id": plan["id"], "status": plan["status"], "added_weight": plan["added_weight"],
                 "base_total": plan["base_total"], "base_colorant": plan["base_colorant"],
                 "items": items,
+                "stale_reason": plan_stale_reason(db, barrel, plan),
             }
         pend = pending_item(db, barrel["id"])
         pend_json = None
         if pend is not None:
-            pend_json = {"item_id": pend["id"], "code": pend["bag_code"]}
+            pend_json = {"item_id": pend["id"], "code": pend["bag_code"], "plan_id": pend["plan_id"]}
         log = [dict(r) for r in db.execute(
             """
-            SELECT b.code, pi.actual_total, pi.actual_colorant, pi.reported_at
-            FROM plan_items pi
-            JOIN plans p ON p.id = pi.plan_id
-            JOIN bags b ON b.id = pi.bag_id
-            WHERE p.barrel_id = ? AND pi.state = 'reported'
-            ORDER BY pi.reported_at, pi.id
+            SELECT r.bag_id, b.code, r.actual_total, r.actual_colorant, r.created_at AS reported_at
+            FROM reports r
+            JOIN bags b ON b.id = r.bag_id
+            WHERE r.barrel_id = ?
+            ORDER BY r.created_at, r.id
             """,
             (barrel["id"],),
         )]
@@ -312,28 +408,70 @@ def create_app(test_config=None):
     @app.post("/api/plan")
     def api_make_plan():
         db = get_db()
+
+        # 1) 短读事务：取一致的桶况/未领袋快照，随后立刻释放写锁。
         with tx(db):
             barrel = require_open_barrel(db)
             if pending_item(db, barrel["id"]):
                 raise ApiError(409, "有一袋待报，请先实称上报再重算")
-            bags = db.execute(
-                "SELECT id, code, total_weight, colorant_weight FROM bags "
-                "WHERE barrel_id = ? AND state = 'available' ORDER BY code",
-                (barrel["id"],),
-            ).fetchall()
+            bags = candidate_bags(db, barrel["id"])
+            key = fingerprint(barrel, bags)
+            barrel_id = barrel["id"]
+            base_total = barrel["total_weight"]
+            base_colorant = barrel["colorant_weight"]
             capacity = barrel["weight_cap"] - barrel["total_weight"]
-            result = find_min_weight_subset(
+            target_percent = barrel["target_percent"]
+
+        # 2) 锁外求解：相同输入只算一次，后来的重算按序等待。
+        def snapshot():
+            """求解前再读一次当前输入指纹（社区同一把读锁）。"""
+            read_db = get_db()
+            with tx(read_db):
+                b = require_open_barrel(read_db)
+                if b["id"] != barrel_id or pending_item(read_db, b["id"]):
+                    return None
+                return fingerprint(b, candidate_bags(read_db, b["id"]))
+
+        result = coordinator.solve(
+            key,
+            lambda: find_min_weight_subset(
                 [(b["id"], b["total_weight"], b["colorant_weight"]) for b in bags],
-                barrel["target_percent"],
-                barrel["total_weight"],
-                barrel["colorant_weight"],
+                target_percent,
+                base_total,
+                base_colorant,
                 capacity,
-            )
+            ),
+            snapshot,
+        )
+
+        # 3) 写事务：按指纹复核，输入变过就丢弃这次结果，绝不换方案/停领。
+        with tx(db):
+            barrel = require_open_barrel(db)
+            if barrel["id"] != barrel_id:
+                raise ApiError(409, "桶已更换，请刷新后重试")
+            if pending_item(db, barrel["id"]):
+                raise ApiError(409, "有一袋待报，请先实称上报再重算")
+            current_bags = candidate_bags(db, barrel["id"])
+            if fingerprint(barrel, current_bags) != key:
+                raise ApiError(409, "桶况或未领袋已变化，本次重算作废，请重试")
+
             if result is None:
-                return jsonify(ok=False, error="无解：现有余袋配不到目标比例或总重超限"), 200
+                return jsonify(ok=False, error="无解：现有未领袋配不到目标比例或总重超限"), 200
             chosen_ids, added = result
+            chosen_ids = list(chosen_ids)
+            by_id = {b["id"]: b for b in current_bags}
+            chosen_ids.sort(key=lambda i: by_id[i]["code"])
 
             old = active_plan(db, barrel["id"])
+            latest = db.execute(
+                "SELECT * FROM plans WHERE barrel_id = ? ORDER BY id DESC LIMIT 1",
+                (barrel["id"],),
+            ).fetchone()
+            if latest is not None and _same_plan(db, latest, chosen_ids, barrel):
+                # 同样的输入 + 同样的结果：并发重算只落一次方案。
+                return jsonify(ok=True, plan_id=latest["id"], added_weight=latest["added_weight"],
+                               bag_codes=[by_id[i]["code"] for i in chosen_ids], reused=True)
+
             if old is not None:
                 db.execute("UPDATE plans SET status = 'superseded' WHERE id = ?", (old["id"],))
                 db.execute(
@@ -351,35 +489,54 @@ def create_app(test_config=None):
                  "completed" if not chosen_ids else "active"),
             )
             plan_id = cur.lastrowid
-            by_id = {b["id"]: b for b in bags}
             codes = []
-            for seq, bag_id in enumerate(sorted(chosen_ids, key=lambda i: by_id[i]["code"]), start=1):
+            for seq, bag_id in enumerate(chosen_ids, start=1):
                 db.execute(
                     "INSERT INTO plan_items (plan_id, bag_id, seq) VALUES (?, ?, ?)",
                     (plan_id, bag_id, seq),
                 )
                 db.execute("UPDATE bags SET state = 'planned' WHERE id = ?", (bag_id,))
                 codes.append(by_id[bag_id]["code"])
-        return jsonify(ok=True, plan_id=plan_id, added_weight=added, bag_codes=codes)
+        return jsonify(ok=True, plan_id=plan_id, added_weight=added, bag_codes=codes, reused=False)
+
+    def _same_plan(db, old, chosen_ids, barrel):
+        if old["status"] == "superseded":
+            return False
+        if (old["base_total"] != barrel["total_weight"]
+                or old["base_colorant"] != barrel["colorant_weight"]
+                or old["bags_version"] != barrel["bags_version"]):
+            return False
+        rows = db.execute(
+            "SELECT bag_id, state FROM plan_items WHERE plan_id = ? ORDER BY seq", (old["id"],)
+        ).fetchall()
+        return [r["bag_id"] for r in rows] == chosen_ids and all(r["state"] == "waiting" for r in rows)
 
     # ---------- 领一袋 ----------
 
     @app.post("/api/pick")
     def api_pick():
+        data = request.get_json(silent=True) or {}
+        # 页面若带了 plan_id（哪怕是 null，表示页面当时没有方案），就严格按它核对，
+        # 防止旧页面从换过的新方案里扣袋。不带该字段则按 API 旧用法处理。
+        page_has_plan = "plan_id" in data
+        page_plan_id = optional_int(data, "plan_id")
+        # 最多等当前一轮求解；排队中的重算不挡领料。
+        coordinator.wait_for_current_solve()
         db = get_db()
         with tx(db):
             barrel = require_open_barrel(db)
             if pending_item(db, barrel["id"]):
                 raise ApiError(409, "有一袋待报，请先实称上报后再领")
+
             plan = active_plan(db, barrel["id"])
+            if page_has_plan and (plan is None or plan["id"] != page_plan_id):
+                raise ApiError(409, "方案已更新，请刷新页面后按当前方案领料，不能按旧方案扣袋")
             if plan is None:
                 raise ApiError(409, "请先计算方案")
-            rep_t, rep_c = reported_sums(db, plan["id"])
-            if (barrel["total_weight"] != plan["base_total"] + rep_t
-                    or barrel["colorant_weight"] != plan["base_colorant"] + rep_c):
-                raise ApiError(409, "桶况已变化，拒领，请重新计算方案")
-            if barrel["bags_version"] != plan["bags_version"]:
-                raise ApiError(409, "余袋已变化，拒领，请重新计算方案")
+            reason = plan_stale_reason(db, barrel, plan)
+            if reason is not None:
+                raise ApiError(409, f"{reason}，拒领")
+
             item = db.execute(
                 "SELECT pi.*, b.code AS bag_code, b.total_weight AS nom_t, b.colorant_weight AS nom_c "
                 "FROM plan_items pi JOIN bags b ON b.id = pi.bag_id "
@@ -387,13 +544,15 @@ def create_app(test_config=None):
                 (plan["id"],),
             ).fetchone()
             if item is None:
-                raise ApiError(409, "方案袋已领完")
+                raise ApiError(409, "方案袋已领完，请重新计算方案")
+            # 领用前桶况快照：之后判待报袋是否已入桶只看这份快照。
             db.execute(
-                "UPDATE plan_items SET state = 'picked', picked_at = datetime('now') WHERE id = ?",
-                (item["id"],),
+                "UPDATE plan_items SET state = 'picked', picked_at = datetime('now'), "
+                "base_total = ?, base_colorant = ? WHERE id = ?",
+                (barrel["total_weight"], barrel["colorant_weight"], item["id"]),
             )
             db.execute("UPDATE bags SET state = 'picked' WHERE id = ?", (item["bag_id"],))
-        return jsonify(ok=True, item_id=item["id"], code=item["bag_code"],
+        return jsonify(ok=True, plan_id=plan["id"], item_id=item["id"], code=item["bag_code"],
                        nominal_total=item["nom_t"], nominal_colorant=item["nom_c"])
 
     # ---------- 实称上报（重报只算一次） ----------
@@ -406,6 +565,8 @@ def create_app(test_config=None):
         actual_colorant = parse_int(data, "actual_colorant", 0)
         if actual_colorant > actual_total:
             raise ApiError(400, "实称色料重不能超过实称总重")
+        # 最多等当前一轮求解；排队中的重算不挡上报。
+        coordinator.wait_for_current_solve()
         db = get_db()
         with tx(db):
             barrel = require_open_barrel(db)
@@ -417,8 +578,19 @@ def create_app(test_config=None):
             ).fetchone()
             if item is None:
                 raise ApiError(404, "方案条目不存在")
-            if item["state"] == "reported":
-                if item["actual_total"] == actual_total and item["actual_colorant"] == actual_colorant:
+
+            ledger = db.execute("SELECT * FROM reports WHERE item_id = ?", (item_id,)).fetchone()
+            if ledger is not None:
+                if (ledger["actual_total"] == actual_total
+                        and ledger["actual_colorant"] == actual_colorant):
+                    return jsonify(ok=True, duplicate=True,
+                                   message="重报已忽略，只记账一次",
+                                   total_weight=barrel["total_weight"],
+                                   colorant_weight=barrel["colorant_weight"])
+                raise ApiError(409, "该袋已上报，重报数值不一致，已拒绝")
+            if item["state"] == "reported":  # 旧库兼容：已报但没有独立台账
+                if (item["actual_total"] == actual_total
+                        and item["actual_colorant"] == actual_colorant):
                     return jsonify(ok=True, duplicate=True,
                                    message="重报已忽略，只记账一次",
                                    total_weight=barrel["total_weight"],
@@ -426,6 +598,15 @@ def create_app(test_config=None):
                 raise ApiError(409, "该袋已上报，重报数值不一致，已拒绝")
             if item["state"] != "picked":
                 raise ApiError(409, "该袋尚未领用，不能上报")
+
+            new_total = barrel["total_weight"] + actual_total
+            new_color = barrel["colorant_weight"] + actual_colorant
+            db.execute(
+                "INSERT INTO reports (barrel_id, plan_id, item_id, bag_id, actual_total, actual_colorant) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (barrel["id"], item["plan_id"], item_id, item["bag_id"],
+                 actual_total, actual_colorant),
+            )
             db.execute(
                 "UPDATE plan_items SET state = 'reported', actual_total = ?, actual_colorant = ?, "
                 "reported_at = datetime('now') WHERE id = ?",
@@ -443,14 +624,13 @@ def create_app(test_config=None):
             ).fetchone()["n"]
             if left == 0:
                 db.execute("UPDATE plans SET status = 'completed' WHERE id = ?", (item["plan_id"],))
-            new_total = barrel["total_weight"] + actual_total
-            new_color = barrel["colorant_weight"] + actual_colorant
         return jsonify(ok=True, duplicate=False, total_weight=new_total, colorant_weight=new_color)
 
     # ---------- 封桶 ----------
 
     @app.post("/api/seal")
     def api_seal():
+        coordinator.wait_for_current_solve()
         db = get_db()
         with tx(db):
             barrel = current_barrel(db)
